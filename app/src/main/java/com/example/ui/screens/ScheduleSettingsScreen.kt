@@ -86,6 +86,8 @@ private val SEND_TIME_PRESETS = listOf(
     ExactSendPreset("9:00 AM", 9, 0),
 )
 
+private val STEP_DELAY_PRESETS = listOf(2, 4, 5, 8)
+
 @Composable
 fun ScheduleSettingsScreen(
     settings: DispatchSettings,
@@ -97,6 +99,7 @@ fun ScheduleSettingsScreen(
     onToggleAutoSend: (Boolean) -> Unit,
     onToggleSingleMessageMode: (Boolean) -> Unit,
     onUpdateExactSendTime: (Int, Int) -> Unit,
+    onUpdateStepDelay: (Int) -> Unit,
     onUpdateDisplayTimeLabel: (String) -> Unit,
     onUpdateCustomTemplateUri: (String) -> Unit,
     onToggleDarkTheme: (Boolean) -> Unit,
@@ -177,11 +180,17 @@ fun ScheduleSettingsScreen(
                     subtitle = "Concede estos permisos una sola vez para que envíe sin tocar el teléfono.",
                     icon = Icons.Rounded.AccessibilityNew,
                 ) {
+                    val accessibilityFullyActive =
+                        automationReadiness.accessibilityEnabled && automationReadiness.accessibilityConnected
                     ChecklistActionRow(
                         title = "1. Accesibilidad · Auto-Envío WhatsApp",
-                        subtitle = "Busca tu grupo, envía la foto + BCV y luego el diferencial",
-                        isReady = automationReadiness.accessibilityEnabled,
-                        actionLabel = "Activar",
+                        subtitle = if (automationReadiness.isAccessibilityPausedBySystem) {
+                            "Android pausó el servicio en segundo plano. Apágalo y vuelve a encenderlo."
+                        } else {
+                            "Busca tu grupo paso a paso y envía la foto + BCV + diferencial sin errores"
+                        },
+                        isReady = accessibilityFullyActive,
+                        actionLabel = if (automationReadiness.isAccessibilityPausedBySystem) "Reactivar" else "Activar",
                         onAction = onOpenAccessibilitySettings,
                         testTag = "setup_accessibility_button",
                     )
@@ -440,6 +449,43 @@ fun ScheduleSettingsScreen(
                                     )
                                 },
                                 modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Pausa paso a paso entre acciones:",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "Da tiempo a WhatsApp para cargar la imagen y cambiar el botón antes de tocar (evita el error de envío y grabaciones de audio).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        STEP_DELAY_PRESETS.forEach { seconds ->
+                            val isSelected = settings.autoSendStepDelaySeconds == seconds
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = { onUpdateStepDelay(seconds) },
+                                label = {
+                                    Text(
+                                        text = "${seconds}s",
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("step_delay_${seconds}s_chip"),
                             )
                         }
                     }

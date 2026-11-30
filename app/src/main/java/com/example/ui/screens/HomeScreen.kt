@@ -35,6 +35,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Calculate
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
@@ -107,6 +108,7 @@ import com.example.ui.theme.WhatsAppGreen
 fun HomeScreen(
     uiState: TasaBisuUiState,
     onRefresh: () -> Unit,
+    onCleanSystem: () -> Unit,
     onStartFullAutoSend: () -> Unit,
     onCancelAutoSend: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
@@ -142,6 +144,7 @@ fun HomeScreen(
                 TopBrandHeader(
                     uiState = uiState,
                     onRefresh = onRefresh,
+                    onCleanSystem = onCleanSystem,
                     onOpenEdit = { showEditDialog = true },
                 )
             }
@@ -300,6 +303,7 @@ fun HomeScreen(
 private fun TopBrandHeader(
     uiState: TasaBisuUiState,
     onRefresh: () -> Unit,
+    onCleanSystem: () -> Unit,
     onOpenEdit: () -> Unit,
 ) {
     Row(
@@ -365,7 +369,19 @@ private fun TopBrandHeader(
             )
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            IconButton(
+                onClick = onCleanSystem,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("clean_system_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CleaningServices,
+                    contentDescription = stringResource(R.string.cd_clean_system),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             IconButton(
                 onClick = onOpenEdit,
                 modifier = Modifier
@@ -914,29 +930,30 @@ private fun WhatsAppDispatchPanel(
                         )
                     }
                 }
+                val accessibilityActive = readiness.accessibilityEnabled && readiness.accessibilityConnected
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = if (readiness.accessibilityEnabled) {
+                    color = if (accessibilityActive) {
                         MaterialTheme.colorScheme.secondaryContainer
                     } else {
                         MaterialTheme.colorScheme.tertiaryContainer
                     },
                 ) {
                     Text(
-                        text = if (readiness.accessibilityEnabled) {
-                            "Auto-Envío ✓"
-                        } else {
-                            "Activar Auto"
+                        text = when {
+                            accessibilityActive -> "Auto-Envío ✓"
+                            readiness.isAccessibilityPausedBySystem -> "Reactivar Auto"
+                            else -> "Activar Auto"
                         },
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (readiness.accessibilityEnabled) {
+                        color = if (accessibilityActive) {
                             WhatsAppGreen
                         } else {
                             MaterialTheme.colorScheme.tertiary
                         },
                         modifier = Modifier
                             .clickable {
-                                if (!readiness.accessibilityEnabled) {
+                                if (!accessibilityActive) {
                                     onOpenAccessibilitySettings()
                                 }
                             }
@@ -999,10 +1016,13 @@ private fun WhatsAppDispatchPanel(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = if (readiness.accessibilityEnabled) {
-                            "Enviar Todo Automático (Foto + Dif. ${uiState.differential.percent}%)"
-                        } else {
-                            "Activar Envío Automático en WhatsApp Business"
+                        text = when {
+                            readiness.accessibilityEnabled && readiness.accessibilityConnected ->
+                                "Enviar Todo Automático (Foto + Dif. ${uiState.differential.percent}%)"
+                            readiness.isAccessibilityPausedBySystem ->
+                                "Reactivar Accesibilidad para Enviar Automático"
+                            else ->
+                                "Activar Envío Automático en WhatsApp Business"
                         },
                         style = MaterialTheme.typography.labelLarge,
                     )

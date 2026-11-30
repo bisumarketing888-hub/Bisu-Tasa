@@ -91,6 +91,13 @@ object WhatsAppDispatcher {
 
             if (resolved != null) {
                 baseIntent.setPackage(resolved.packageName)
+                runCatching {
+                    context.grantUriPermission(
+                        resolved.packageName,
+                        imageUri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
                 context.startActivity(baseIntent)
                 DispatchOutcome.Launched(resolved.displayName)
             } else {

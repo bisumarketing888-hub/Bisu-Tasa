@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Bundle
@@ -20,17 +21,22 @@ import java.text.Normalizer
  * AccessibilityService strictly scoped to WhatsApp Business (com.whatsapp.w4b) and WhatsApp
  * (com.whatsapp). Remains completely dormant unless [AutoSendOrchestrator.isRunning] is active.
  *
- * Key Xiaomi HyperOS & WhatsApp Business 2025/2026 reliability guarantees:
- * 1) Inspects `windows` (not only `rootInActiveWindow`) so the WhatsApp Business window is always
+ * Reliability & safety guarantees:
+ * 1) Strict step-by-step pacing via [AutoSendOrchestrator.canPerformNextAction] and
+ *    [AutoSendOrchestrator.scheduleNextActionAfter] so actions run calmly one-by-one rather than
+ *    firing simultaneously.
+ * 2) Strict anti-microphone / anti-wrong-button guard: NEVER taps voice-note / mic / audio /
+ *    record / camera / attach buttons, and NEVER taps the bottom-right FAB if WhatsApp is already
+ *    inside the Chat screen during Media Preview confirmation.
+ * 3) Inspects `windows` (not only `rootInActiveWindow`) so the WhatsApp Business window is always
  *    found even when the soft keyboard (IME) currently holds input focus after typing a search.
- * 2) Uses real physical-equivalent touch gestures (`dispatchGesture`) to tap the group row and
- *    the green Next / Send buttons, bypassing RecyclerView/TouchDelegate views that ignore virtual clicks.
- * 3) Measures the exact bottom Y of the search bar instead of a fixed screen percentage, and
- *    detects the green Send/Next FAB even when pushed up above an open keyboard.
+ * 4) Uses real touch gestures (`dispatchGesture`) to tap the group row and Next / Send buttons,
+ *    falling back to virtual ACTION_CLICK if needed.
  */
 class WhatsAppAutoSendService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var isProcessingWindow = false
 
     private val pollingRunnable = object : Runnable {
         override fun run() {
@@ -50,6 +56,14 @@ class WhatsAppAutoSendService : AccessibilityService() {
         instance = this
     }
 
+    override fun onUnbind(intent: Intent?): Boolean {
+        stopActivePollingLoop()
+        if (instance === this) {
+            instance = null
+        }
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
         stopActivePollingLoop()
         if (instance === this) {
@@ -64,18 +78,11 @@ class WhatsAppAutoSendService : AccessibilityService() {
 
     fun startActivePollingLoop() {
         mainHandler.removeCallbacks(pollingRunnable)
-        mainHandler.postDelayed(pollingRunnable, 450L)
+        mainHandler.postDelayed(pollingRunnable, POLL_INTERVAL_MS)
     }
 
     fun stopActivePollingLoop() {
         mainHandler.removeCallbacks(pollingRunnable)
-    }
-
-    fun triggerActiveWindowScan() {
-        mainHandler.post {
-            val waRoot = findWhatsAppWindowRoot() ?: return@post
-            processActiveWindow(waRoot)
-        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -114,65 +121,78 @@ class WhatsAppAutoSendService : AccessibilityService() {
     }
 
     private fun processActiveWindow(root: AccessibilityNodeInfo) {
+        if (isProcessingWindow) return
         val job = AutoSendOrchestrator.currentJob ?: return
         val phase = AutoSendOrchestrator.status.value.phase
         val now = System.currentTimeMillis()
-        if (now - AutoSendOrchestrator.lastActionTimestampMs < MIN_ACTION_INTERVAL_MS) return
+        if (!AutoSendOrchestrator.canPerformNextAction(now)) return
 
-        val pkg = root.packageName?.toString() ?: job.targetPackage
+        isProcessingWindow = true
+        try {
+            val pkg = root.packageName?.toString() ?: job.targetPackage
 
-        when (phase) {
-            AutoSendPhase.STEP1_SELECTING_GROUP -> {
-                handleGroupSelectionScreen(
-                    root = root,
-                    pkg = pkg,
-                    groupName = job.targetGroupName,
-                    isStep1 = true,
-                )
+            when (phase) {
+                AutoSendPhase.STEP1_SELECTING_GROUP -> {
+                    handleGroupSelectionScreen(
+                        root = root,
+                        pkg = pkg,
+                        job = job,
+                        isStep1 = true,
+                    )
+                }
+
+                AutoSendPhase.STEP1_CONFIRMING_MEDIA -> {
+                    handleMediaPreviewSend(
+                        root = root,
+                        pkg = pkg,
+                        job = job,
+                    )
+                }
+
+                AutoSendPhase.STEP2_SENDING_DIFF_IN_CHAT -> {
+                    handleDirectChatDifferentialSend(
+                        root = root,
+                        pkg = pkg,
+                        job = job,
+                    )
+                }
+
+                AutoSendPhase.STEP2_SELECTING_GROUP_FALLBACK -> {
+                    handleGroupSelectionScreen(
+                        root = root,
+                        pkg = pkg,
+                        job = job,
+                        isStep1 = false,
+                    )
+                }
+
+                AutoSendPhase.STEP2_CONFIRMING_TEXT_FALLBACK -> {
+                    handleDirectChatDifferentialSend(
+                        root = root,
+                        pkg = pkg,
+                        job = job,
+                    )
+                }
+
+                AutoSendPhase.STEP1_SENT_WAITING_STEP2,
+                AutoSendPhase.IDLE -> Unit
             }
-
-            AutoSendPhase.STEP1_CONFIRMING_MEDIA -> {
-                handleMediaPreviewSend(root = root, pkg = pkg, caption = job.imageCaption)
-            }
-
-            AutoSendPhase.STEP2_SENDING_DIFF_IN_CHAT -> {
-                handleDirectChatDifferentialSend(
-                    root = root,
-                    pkg = pkg,
-                    diffMessage = job.differentialMessage,
-                )
-            }
-
-            AutoSendPhase.STEP2_SELECTING_GROUP_FALLBACK -> {
-                handleGroupSelectionScreen(
-                    root = root,
-                    pkg = pkg,
-                    groupName = job.targetGroupName,
-                    isStep1 = false,
-                )
-            }
-
-            AutoSendPhase.STEP2_CONFIRMING_TEXT_FALLBACK -> {
-                handleDirectChatDifferentialSend(
-                    root = root,
-                    pkg = pkg,
-                    diffMessage = job.differentialMessage,
-                )
-            }
-
-            AutoSendPhase.STEP1_SENT_WAITING_STEP2,
-            AutoSendPhase.IDLE -> Unit
+        } finally {
+            isProcessingWindow = false
         }
     }
 
     private fun handleGroupSelectionScreen(
         root: AccessibilityNodeInfo,
         pkg: String,
-        groupName: String,
+        job: AutoSendJob,
         isStep1: Boolean,
     ) {
+        val groupName = job.targetGroupName
+        val stepDelayMs = job.stepDelayMs
+
         // 1. Check if WhatsApp Business ALREADY moved to Media Preview or Chat screen
-        if (isStep1 && isMediaPreviewScreen(root, pkg)) {
+        if (isStep1 && isStrictMediaPreviewScreen(root, pkg)) {
             AutoSendOrchestrator.onStep1GroupConfirmed()
             return
         }
@@ -183,11 +203,11 @@ class WhatsAppAutoSendService : AccessibilityService() {
 
         val now = System.currentTimeMillis()
 
-        // 2. If we already tapped the group row, look for the green Next / Send FAB right away
+        // 2. If we already tapped the group row and paused, tap the green Next / Send FAB
         if (AutoSendOrchestrator.groupRowClickedInCurrentPhase) {
             val confirmFab = findSendOrNextButton(root, pkg, allowKeyboardAwareFabFallback = true)
             if (confirmFab != null) {
-                AutoSendOrchestrator.updateStatusText("Grupo seleccionado ✓ · Confirmando envío...")
+                AutoSendOrchestrator.updateStatusText("Paso 3/4: Confirmando grupo seleccionado...")
                 if (tapNodeWithGestureOrClick(confirmFab)) {
                     if (isStep1) {
                         AutoSendOrchestrator.onStep1GroupConfirmed()
@@ -198,9 +218,9 @@ class WhatsAppAutoSendService : AccessibilityService() {
                 }
             }
 
-            // If 1.6s passed since tapping the row and no FAB appeared yet, allow a clean retry
-            if (now - AutoSendOrchestrator.lastRowTapTimeMs > 1_600L &&
-                AutoSendOrchestrator.groupRowTapAttempts < 4
+            // If enough time passed since tapping the row and no FAB appeared yet, allow a clean retry
+            if (now - AutoSendOrchestrator.lastRowTapTimeMs > (stepDelayMs + 2_500L) &&
+                AutoSendOrchestrator.groupRowTapAttempts < 3
             ) {
                 AutoSendOrchestrator.groupRowClickedInCurrentPhase = false
             } else {
@@ -229,17 +249,17 @@ class WhatsAppAutoSendService : AccessibilityService() {
             allowSingleResultFallback = AutoSendOrchestrator.searchTextTypedInCurrentPhase,
         )
         if (matchingRow != null) {
-            AutoSendOrchestrator.updateStatusText("Tocando grupo \"$groupName\"...")
+            AutoSendOrchestrator.updateStatusText("Paso 2/4: Seleccionando \"$groupName\"...")
             if (tapNodeWithGestureOrClick(matchingRow)) {
                 AutoSendOrchestrator.groupRowClickedInCurrentPhase = true
                 AutoSendOrchestrator.groupRowTapAttempts += 1
                 AutoSendOrchestrator.lastRowTapTimeMs = now
-                AutoSendOrchestrator.lastActionTimestampMs = now
+                AutoSendOrchestrator.scheduleNextActionAfter(stepDelayMs)
                 return
             }
         }
 
-        // 5. If group isn't visible yet, type the group name into the Search bar
+        // 5. If group isn't visible yet, type the group name into the Search bar and wait calmly
         if (searchEditText != null) {
             if (!AutoSendOrchestrator.searchTextTypedInCurrentPhase) {
                 val args = Bundle().apply {
@@ -250,18 +270,20 @@ class WhatsAppAutoSendService : AccessibilityService() {
                 }
                 if (searchEditText.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
                     AutoSendOrchestrator.searchTextTypedInCurrentPhase = true
-                    AutoSendOrchestrator.lastActionTimestampMs = now
-                    AutoSendOrchestrator.updateStatusText("Buscando \"$groupName\" en WhatsApp Business...")
+                    AutoSendOrchestrator.scheduleNextActionAfter(stepDelayMs)
+                    AutoSendOrchestrator.updateStatusText("Paso 1/4: Buscando \"$groupName\"...")
                 }
             }
             return
         }
 
+        // 6. Tap the Search icon to reveal the Search bar
         if (!AutoSendOrchestrator.searchTriggeredInCurrentPhase) {
             val searchButton = findSearchButton(root, pkg)
             if (searchButton != null && tapNodeWithGestureOrClick(searchButton)) {
                 AutoSendOrchestrator.searchTriggeredInCurrentPhase = true
-                AutoSendOrchestrator.lastActionTimestampMs = now
+                AutoSendOrchestrator.scheduleNextActionAfter(minOf(stepDelayMs, 2_500L))
+                AutoSendOrchestrator.updateStatusText("Paso 1/4: Abriendo buscador en WhatsApp...")
             }
         }
     }
@@ -269,25 +291,41 @@ class WhatsAppAutoSendService : AccessibilityService() {
     private fun handleMediaPreviewSend(
         root: AccessibilityNodeInfo,
         pkg: String,
-        caption: String,
+        job: AutoSendJob,
     ) {
-        // Wait until ContactPicker has actually transitioned to the Media Preview screen
-        val stillOnContactPicker =
-            findSearchEditText(root, pkg) != null ||
-                root.findAccessibilityNodeInfosByViewId("$pkg:id/contactpicker_row_name")
-                    ?.isNotEmpty() == true
-        if (stillOnContactPicker && !isMediaPreviewScreen(root, pkg)) {
+        if (AutoSendOrchestrator.step1SendTapped) return
+
+        // CRITICAL SAFETY GUARD 1: If WhatsApp is already inside the Chat conversation screen
+        // (chat message entry exists and media preview toolbar does NOT), NEVER tap anything —
+        // the bottom-right button there is the Microphone (voice note recorder)!
+        val inChatScreen = findChatEntryInput(root, pkg) != null && !isStrictMediaPreviewScreen(root, pkg)
+        if (inChatScreen) {
             return
         }
 
-        // Wait a short beat after entering Media Preview so WhatsApp finishes loading image & caption
-        if (System.currentTimeMillis() - AutoSendOrchestrator.lastActionTimestampMs < 950L) {
+        // CRITICAL SAFETY GUARD 2: Verify we left ContactPicker AND are genuinely on Media Preview
+        val stillOnContactPicker = isContactPickerScreen(root, pkg)
+        if (stillOnContactPicker) {
+            return
+        }
+
+        val onMediaPreview = isStrictMediaPreviewScreen(root, pkg) ||
+            (hasExplicitSendButton(root, pkg) && !hasVoiceOrMicButton(root))
+        if (!onMediaPreview) {
+            return
+        }
+
+        // CRITICAL SAFETY GUARD 3: Wait calmly so WhatsApp finishes attaching the PNG image
+        // and replacing any placeholder icon with the real Send button
+        val now = System.currentTimeMillis()
+        val requiredMediaSettleMs = job.stepDelayMs.coerceAtLeast(3_000L)
+        if (now - AutoSendOrchestrator.enteredMediaPreviewAtMs < requiredMediaSettleMs) {
             return
         }
 
         // Ensure caption is populated if WhatsApp didn't pre-fill EXTRA_TEXT
         val captionNode = findCaptionInput(root, pkg)
-        if (captionNode != null) {
+        if (captionNode != null && !AutoSendOrchestrator.mediaCaptionFilledInCurrentPhase) {
             val existingText = captionNode.text?.toString().orEmpty().trim()
             val looksPlaceholder = existingText.isBlank() ||
                 existingText.contains("comentario", ignoreCase = true) ||
@@ -296,20 +334,36 @@ class WhatsAppAutoSendService : AccessibilityService() {
                 val args = Bundle().apply {
                     putCharSequence(
                         AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                        caption,
+                        job.imageCaption,
                     )
                 }
-                captionNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                AutoSendOrchestrator.lastActionTimestampMs = System.currentTimeMillis()
-                return
+                if (captionNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                    AutoSendOrchestrator.mediaCaptionFilledInCurrentPhase = true
+                    AutoSendOrchestrator.scheduleNextActionAfter(minOf(job.stepDelayMs, 2_500L))
+                    AutoSendOrchestrator.updateStatusText("Paso 4/4: Cargando descripción y preparando envío...")
+                    return
+                }
+            } else {
+                AutoSendOrchestrator.mediaCaptionFilledInCurrentPhase = true
             }
         }
 
-        val sendButton = findSendOrNextButton(root, pkg, allowKeyboardAwareFabFallback = true)
-        if (sendButton != null) {
-            AutoSendOrchestrator.updateStatusText("Enviando imagen y diferencial...")
+        // Only tap a verified Send button (strictly excluding mic/voice/audio/camera/record buttons)
+        val allowFabFallback = isStrictMediaPreviewScreen(root, pkg) && !hasVoiceOrMicButton(root)
+        val sendButton = findSendOrNextButton(
+            root = root,
+            pkg = pkg,
+            allowKeyboardAwareFabFallback = allowFabFallback,
+        )
+        if (sendButton != null && !isForbiddenActionNode(sendButton)) {
+            // Lock single-tap BEFORE dispatching gesture so no second tap can ever hit the chat screen
+            AutoSendOrchestrator.step1SendTapped = true
+            AutoSendOrchestrator.updateStatusText("Paso 4/4: Enviando imagen y diferencial...")
             if (tapNodeWithGestureOrClick(sendButton)) {
                 AutoSendOrchestrator.onStep1ImageSent()
+            } else {
+                AutoSendOrchestrator.step1SendTapped = false
+                AutoSendOrchestrator.scheduleNextActionAfter(2_000L)
             }
         }
     }
@@ -317,8 +371,9 @@ class WhatsAppAutoSendService : AccessibilityService() {
     private fun handleDirectChatDifferentialSend(
         root: AccessibilityNodeInfo,
         pkg: String,
-        diffMessage: String,
+        job: AutoSendJob,
     ) {
+        if (AutoSendOrchestrator.step2SendTapped) return
         val entryNode = findChatEntryInput(root, pkg) ?: return
         val currentText = entryNode.text?.toString().orEmpty()
 
@@ -328,25 +383,33 @@ class WhatsAppAutoSendService : AccessibilityService() {
             val args = Bundle().apply {
                 putCharSequence(
                     AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                    diffMessage,
+                    job.differentialMessage,
                 )
             }
             if (entryNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
                 AutoSendOrchestrator.step2TextTypedInChat = true
-                AutoSendOrchestrator.lastActionTimestampMs = System.currentTimeMillis()
+                // Wait so WhatsApp switches the bottom-right button from Microphone to Send!
+                AutoSendOrchestrator.scheduleNextActionAfter(job.stepDelayMs.coerceAtLeast(2_500L))
             }
             return
         }
 
+        // In chat screen, NEVER use blind FAB fallback (would hit Microphone if text wasn't recognized)
         val sendButton = findSendOrNextButton(root, pkg, allowKeyboardAwareFabFallback = false)
-        if (sendButton != null && tapNodeWithGestureOrClick(sendButton)) {
-            AutoSendOrchestrator.onStep2DifferentialSent()
+        if (sendButton != null && !isForbiddenActionNode(sendButton)) {
+            AutoSendOrchestrator.step2SendTapped = true
+            if (tapNodeWithGestureOrClick(sendButton)) {
+                AutoSendOrchestrator.onStep2DifferentialSent()
+            } else {
+                AutoSendOrchestrator.step2SendTapped = false
+                AutoSendOrchestrator.scheduleNextActionAfter(2_000L)
+            }
         }
     }
 
     /**
-     * Dispatches a genuine screen touch gesture at the center of [node] (preferred on Xiaomi
-     * HyperOS + WhatsApp Business because RecyclerView touch handlers and FABs always respond to
+     * Dispatches a genuine screen touch gesture at the center of [node] (preferred on Android
+     * + WhatsApp Business because RecyclerView touch handlers and FABs always respond to
      * real taps), falling back to virtual ACTION_CLICK if gesture dispatch isn't accepted.
      */
     private fun tapNodeWithGestureOrClick(node: AccessibilityNodeInfo): Boolean {
@@ -370,7 +433,18 @@ class WhatsAppAutoSendService : AccessibilityService() {
         }
     }
 
-    private fun isMediaPreviewScreen(root: AccessibilityNodeInfo, pkg: String): Boolean {
+    private fun isContactPickerScreen(root: AccessibilityNodeInfo, pkg: String): Boolean {
+        if (isStrictMediaPreviewScreen(root, pkg)) return false
+        if (findSearchEditText(root, pkg) != null) return true
+        if (root.findAccessibilityNodeInfosByViewId("$pkg:id/contactpicker_row_name")
+                ?.isNotEmpty() == true
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun isStrictMediaPreviewScreen(root: AccessibilityNodeInfo, pkg: String): Boolean {
         if (findCaptionInput(root, pkg) != null) return true
         val mediaToolbarIds = listOf(
             "$pkg:id/crop",
@@ -380,6 +454,9 @@ class WhatsAppAutoSendService : AccessibilityService() {
             "$pkg:id/add_caption",
             "$pkg:id/send_media_btn",
             "$pkg:id/media_preview_caption",
+            "$pkg:id/caption_layout",
+            "$pkg:id/media_preview_pager",
+            "$pkg:id/photo_preview",
         )
         for (id in mediaToolbarIds) {
             if (root.findAccessibilityNodeInfosByViewId(id)?.isNotEmpty() == true) {
@@ -387,9 +464,67 @@ class WhatsAppAutoSendService : AccessibilityService() {
             }
         }
         return findFirstByContentDescription(
-            root,
-            listOf("recortar", "crop", "dibujar", "añade un comentario", "add a caption", "hd"),
+            root = root,
+            keywords = listOf(
+                "recortar",
+                "crop",
+                "dibujar",
+                "anade un comentario",
+                "add a caption",
+                "calidad hd",
+                "hd",
+                "girar",
+                "rotate",
+            ),
+            rejectForbidden = false,
         ) != null
+    }
+
+    private fun hasExplicitSendButton(root: AccessibilityNodeInfo, pkg: String): Boolean {
+        val explicitIds = listOf(
+            "$pkg:id/send",
+            "$pkg:id/send_media_btn",
+        )
+        for (id in explicitIds) {
+            val match = root.findAccessibilityNodeInfosByViewId(id)
+                ?.firstOrNull { it.isEnabled && hasValidBounds(it) && !isForbiddenActionNode(it) }
+            if (match != null) return true
+        }
+        return findFirstByContentDescription(
+            root = root,
+            keywords = listOf("enviar", "send"),
+            rejectForbidden = true,
+        ) != null
+    }
+
+    private fun hasVoiceOrMicButton(root: AccessibilityNodeInfo): Boolean {
+        val allNodes = collectAllNodes(root)
+        return allNodes.any { node ->
+            val resId = node.viewIdResourceName.orEmpty().lowercase()
+            val desc = normalizeText(node.contentDescription?.toString().orEmpty())
+            resId.contains("voice_note") ||
+                resId.contains("ptt") ||
+                desc.contains("mensaje de voz") ||
+                desc.contains("nota de voz") ||
+                desc.contains("voice message") ||
+                desc.contains("grabar audio") ||
+                desc.contains("pausar")
+        }
+    }
+
+    /**
+     * Strict safety check preventing the service from EVER tapping microphone, voice-note,
+     * audio recording, camera, attachment, emoji, call, or delete buttons.
+     */
+    private fun isForbiddenActionNode(node: AccessibilityNodeInfo): Boolean {
+        val resId = node.viewIdResourceName.orEmpty().lowercase()
+        val desc = normalizeText(node.contentDescription?.toString().orEmpty())
+        val text = normalizeText(node.text?.toString().orEmpty())
+        val combined = "$resId $desc $text"
+
+        return FORBIDDEN_ACTION_KEYWORDS.any { keyword ->
+            combined.contains(keyword)
+        }
     }
 
     /**
@@ -434,7 +569,7 @@ class WhatsAppAutoSendService : AccessibilityService() {
                 !isSectionHeader(node.text?.toString().orEmpty())
         }?.let { return findRowContainerOrSelf(it, minTopY) }
 
-        // 2. Partial normalized match (handles emojis or prefixes like "📌 NOTAS DE TRABAJO")
+        // 2. Partial normalized match (handles emojis or prefixes like "COTIZACIÓN DE BISU 888📊📈")
         textCandidates.firstOrNull { node ->
             val raw = node.text?.toString().orEmpty()
             val norm = normalizeText(raw)
@@ -593,7 +728,11 @@ class WhatsAppAutoSendService : AccessibilityService() {
                 ?.firstOrNull { it.isVisibleToUser }
                 ?.let { return it }
         }
-        return findFirstByContentDescription(root, listOf("buscar", "search"))
+        return findFirstByContentDescription(
+            root = root,
+            keywords = listOf("buscar", "search"),
+            rejectForbidden = false,
+        )
     }
 
     private fun findSearchEditText(root: AccessibilityNodeInfo, pkg: String): AccessibilityNodeInfo? {
@@ -651,12 +790,13 @@ class WhatsAppAutoSendService : AccessibilityService() {
         )
         for (id in ids) {
             root.findAccessibilityNodeInfosByViewId(id)
-                ?.firstOrNull { it.isEnabled && hasValidBounds(it) }
+                ?.firstOrNull { it.isEnabled && hasValidBounds(it) && !isForbiddenActionNode(it) }
                 ?.let { return it }
         }
         findFirstByContentDescription(
-            root,
-            listOf("enviar", "send", "siguiente", "next", "reenviar", "forward", "listo", "done"),
+            root = root,
+            keywords = listOf("enviar", "send", "siguiente", "next", "reenviar", "forward", "listo", "done"),
+            rejectForbidden = true,
         )?.let { return it }
 
         if (allowKeyboardAwareFabFallback) {
@@ -667,7 +807,8 @@ class WhatsAppAutoSendService : AccessibilityService() {
 
     /**
      * Locates WhatsApp's green circular Send / Next FAB on the right side of the screen,
-     * including when pushed upward above an open soft keyboard (top >= 35% of screen height).
+     * including when pushed upward above an open soft keyboard (top >= 35% of screen height),
+     * while strictly rejecting voice-note / microphone / camera / attachment buttons.
      */
     private fun findRightSideActionFab(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val screen = Rect()
@@ -682,6 +823,7 @@ class WhatsAppAutoSendService : AccessibilityService() {
 
         for (node in allNodes) {
             if (!node.isClickable || !node.isEnabled || isEditableNode(node)) continue
+            if (isForbiddenActionNode(node)) continue
             val rect = Rect()
             node.getBoundsInScreen(rect)
             val isFabSized = rect.width() in 85..260 && rect.height() in 85..260
@@ -705,9 +847,11 @@ class WhatsAppAutoSendService : AccessibilityService() {
     private fun findFirstByContentDescription(
         root: AccessibilityNodeInfo,
         keywords: List<String>,
+        rejectForbidden: Boolean,
     ): AccessibilityNodeInfo? {
         val allNodes = collectAllNodes(root)
         for (node in allNodes) {
+            if (rejectForbidden && isForbiddenActionNode(node)) continue
             val desc = normalizeText(node.contentDescription?.toString().orEmpty())
             if (desc.isNotEmpty() && node.isEnabled && hasValidBounds(node)) {
                 if (keywords.any { kw -> desc == kw || desc.startsWith("$kw ") || desc.contains(kw) }) {
@@ -757,12 +901,46 @@ class WhatsAppAutoSendService : AccessibilityService() {
     }
 
     companion object {
-        private const val MIN_ACTION_INTERVAL_MS = 520L
-        private const val POLL_INTERVAL_MS = 600L
+        private const val POLL_INTERVAL_MS = 650L
+
+        private val FORBIDDEN_ACTION_KEYWORDS = listOf(
+            "voice",
+            "mic",
+            "audio",
+            "ptt",
+            "record",
+            "grabar",
+            "grabacion",
+            "nota de voz",
+            "mensaje de voz",
+            "camera",
+            "camara",
+            "attach",
+            "adjuntar",
+            "clip",
+            "emoji",
+            "sticker",
+            "call",
+            "llamar",
+            "video",
+            "pause",
+            "pausar",
+            "delete",
+            "eliminar",
+            "discard",
+            "descartar",
+            "cancel",
+        )
 
         @Volatile
         var instance: WhatsAppAutoSendService? = null
             private set
+
+        /**
+         * Returns true only when Android currently has a live, bound instance of the
+         * AccessibilityService (detects when HyperOS/Android paused or killed the service).
+         */
+        fun isServiceConnected(): Boolean = instance != null
 
         fun isServiceEnabled(context: Context): Boolean {
             if (instance != null) return true

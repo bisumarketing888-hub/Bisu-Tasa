@@ -56,6 +56,7 @@ data class DispatchSettings(
     val singleMessageMode: Boolean = true,
     val exactSendHour: Int = 9,
     val exactSendMinute: Int = 0,
+    val autoSendStepDelaySeconds: Int = DEFAULT_STEP_DELAY_SECONDS,
     val windowStartHour: Int = 8,
     val windowStartMinute: Int = 55,
     val windowEndHour: Int = 9,
@@ -70,22 +71,27 @@ data class DispatchSettings(
     companion object {
         const val DEFAULT_TARGET_GROUP = "COTIZACIÓN DE BISU 888📊📈"
         const val DEFAULT_GITHUB_REPO = "https://github.com/bisumarketing888-hub/Bisu-Tasa"
+        const val DEFAULT_STEP_DELAY_SECONDS = 4
     }
 }
 
 data class AutomationReadiness(
     val accessibilityEnabled: Boolean = false,
+    val accessibilityConnected: Boolean = false,
     val exactAlarmGranted: Boolean = false,
     val batteryUnrestricted: Boolean = false,
     val whatsAppInstalled: Boolean = false,
     val groupConfigured: Boolean = false,
 ) {
+    val isAccessibilityPausedBySystem: Boolean
+        get() = accessibilityEnabled && !accessibilityConnected
+
     val isReadyForUnattendedSend: Boolean
-        get() = accessibilityEnabled && whatsAppInstalled && groupConfigured
+        get() = accessibilityEnabled && accessibilityConnected && whatsAppInstalled && groupConfigured
 
     val completedStepsCount: Int
         get() = listOf(
-            accessibilityEnabled,
+            accessibilityEnabled && accessibilityConnected,
             exactAlarmGranted,
             batteryUnrestricted,
             groupConfigured,

@@ -32,6 +32,7 @@ class SettingsStore(private val context: Context) {
         val SINGLE_MESSAGE_MODE = booleanPreferencesKey("single_message_mode")
         val EXACT_SEND_HOUR = intPreferencesKey("exact_send_hour")
         val EXACT_SEND_MINUTE = intPreferencesKey("exact_send_minute")
+        val AUTO_SEND_STEP_DELAY_SECONDS = intPreferencesKey("auto_send_step_delay_seconds")
         val WINDOW_START_HOUR = intPreferencesKey("window_start_hour")
         val WINDOW_START_MINUTE = intPreferencesKey("window_start_minute")
         val WINDOW_END_HOUR = intPreferencesKey("window_end_hour")
@@ -83,6 +84,10 @@ class SettingsStore(private val context: Context) {
             singleMessageMode = prefs[Keys.SINGLE_MESSAGE_MODE] ?: true,
             exactSendHour = prefs[Keys.EXACT_SEND_HOUR] ?: 9,
             exactSendMinute = prefs[Keys.EXACT_SEND_MINUTE] ?: 0,
+            autoSendStepDelaySeconds = (
+                prefs[Keys.AUTO_SEND_STEP_DELAY_SECONDS]
+                    ?: DispatchSettings.DEFAULT_STEP_DELAY_SECONDS
+                ).coerceIn(2, 10),
             windowStartHour = prefs[Keys.WINDOW_START_HOUR] ?: 8,
             windowStartMinute = prefs[Keys.WINDOW_START_MINUTE] ?: 50,
             windowEndHour = prefs[Keys.WINDOW_END_HOUR] ?: 8,
@@ -146,6 +151,12 @@ class SettingsStore(private val context: Context) {
             val endTotal = hour * 60 + minute + 4
             it[Keys.WINDOW_END_HOUR] = (endTotal / 60) % 24
             it[Keys.WINDOW_END_MINUTE] = endTotal % 60
+        }
+    }
+
+    suspend fun updateAutoSendStepDelaySeconds(seconds: Int) {
+        context.tasaBisuDataStore.edit {
+            it[Keys.AUTO_SEND_STEP_DELAY_SECONDS] = seconds.coerceIn(2, 10)
         }
     }
 

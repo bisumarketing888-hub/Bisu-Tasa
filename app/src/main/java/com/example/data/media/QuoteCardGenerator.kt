@@ -123,7 +123,8 @@ object QuoteCardGenerator {
     }
 
     /**
-     * Saves the generated Bitmap into the FileProvider-backed cache directory and returns its content:// URI.
+     * Saves the generated Bitmap into the FileProvider-backed cache directory with a unique
+     * timestamped filename so WhatsApp never hits a stale or deleted URI while attaching media.
      */
     suspend fun saveForSharing(
         context: Context,
@@ -131,22 +132,55 @@ object QuoteCardGenerator {
         dateKey: String = RateCalculator.formatDateKey(),
     ): Uri = withContext(Dispatchers.IO) {
         val dir = File(context.cacheDir, CARDS_DIR).apply { mkdirs() }
-        // Keep cache clean by removing older generated cards
-        dir.listFiles()?.forEach { existing ->
-            if (existing.name.startsWith("cotizacion_bcv_")) {
-                existing.delete()
+        val now = System.currentTimeMillis()
+
+        // Clean only old cached PNGs (older than 2 minutes) and keep at most 3 recent files
+        val existingCards = dir.listFiles()
+            ?.filter { it.isFile && it.name.startsWith("cotizacion_bcv_") }
+            ?.sortedByDescending { it.lastModified() }
+            .orEmpty()
+        existingCards.forEachIndexed { index, file ->
+            val isExpired = (now - file.lastModified()) > 120_000L
+            if (index >= 3 || (index >= 1 && isExpired)) {
+                runCatching { file.delete() }
             }
         }
-        val outFile = File(dir, "cotizacion_bcv_${dateKey.replace("-", "")}.png")
+
+        val outFile = File(dir, "cotizacion_bcv_${dateKey.replace("-", "")}_$now.png")
         FileOutputStream(outFile).use { fos ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
             fos.flush()
+            runCatching { fos.fd.sync() }
         }
         FileProvider.getUriForFile(
             context,
             "${context.packageName}.fileprovider",
             outFile,
         )
+    }
+
+    /**
+     * Removes all temporary generated PNG files from the app cache so automation starts clean.
+     */
+    suspend fun clearGeneratedCache(context: Context): Int = withContext(Dispatchers.IO) {
+        var deletedCount = 0
+        val dir = File(context.cacheDir, CARDS_DIR)
+        if (dir.exists()) {
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile && runCatching { file.delete() }.getOrDefault(false)) {
+                    deletedCount++
+                }
+            }
+        }
+        // Also clear any stray root cache PNG/tmp files without touching system/DB folders
+        context.cacheDir.listFiles()?.forEach { file ->
+            if (file.isFile && (file.name.endsWith(".png", true) || file.name.endsWith(".tmp", true))) {
+                if (runCatching { file.delete() }.getOrDefault(false)) {
+                    deletedCount++
+                }
+            }
+        }
+        deletedCount
     }
 
     /**

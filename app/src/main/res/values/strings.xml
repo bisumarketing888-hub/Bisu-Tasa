@@ -26,6 +26,7 @@
     <string name="cd_copy_caption">Copiar texto de cotización BCV</string>
     <string name="cd_copy_diff">Copiar texto de diferencial</string>
     <string name="cd_edit_rates">Editar tasas manualmente</string>
+    <string name="cd_clean_system">Limpiar caché y reiniciar envío automático</string>
     <string name="cd_select_offer">Ver anuncios de Binance P2P</string>
     <string name="cd_whatsapp_icon">WhatsApp Business</string>
     <string name="accessibility_service_label">Tasa Bisu · Auto-Envío WhatsApp</string>

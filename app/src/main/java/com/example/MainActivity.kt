@@ -210,6 +210,7 @@ private fun TasaBisuAppRoot(viewModel: TasaBisuViewModel) {
                     AppTab.HOME -> HomeScreen(
                         uiState = uiState,
                         onRefresh = { viewModel.refreshRates() },
+                        onCleanSystem = { viewModel.cleanSystemAndReset() },
                         onStartFullAutoSend = { viewModel.startFullAutoSendNow() },
                         onCancelAutoSend = { viewModel.cancelAutoSend() },
                         onOpenAccessibilitySettings = { viewModel.openAccessibilitySettings() },
@@ -245,6 +246,7 @@ private fun TasaBisuAppRoot(viewModel: TasaBisuViewModel) {
                         onToggleAutoSend = { viewModel.updateAutoSendEnabled(it) },
                         onToggleSingleMessageMode = { viewModel.updateSingleMessageMode(it) },
                         onUpdateExactSendTime = { h, m -> viewModel.updateExactSendTime(h, m) },
+                        onUpdateStepDelay = { viewModel.updateAutoSendStepDelay(it) },
                         onUpdateDisplayTimeLabel = { viewModel.updateDisplayTimeLabel(it) },
                         onUpdateCustomTemplateUri = { viewModel.updateCustomTemplateUri(it) },
                         onToggleDarkTheme = { viewModel.updateDarkTheme(it) },

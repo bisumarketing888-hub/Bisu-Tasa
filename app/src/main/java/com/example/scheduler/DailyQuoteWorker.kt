@@ -168,7 +168,8 @@ class DailyQuoteWorker(
         val startedAutoSend = if (
             settings.autoSendEnabled &&
             settings.targetGroupName.isNotBlank() &&
-            WhatsAppAutoSendService.isServiceEnabled(applicationContext)
+            WhatsAppAutoSendService.isServiceEnabled(applicationContext) &&
+            WhatsAppAutoSendService.isServiceConnected()
         ) {
             withContext(Dispatchers.Main) {
                 AutoSendOrchestrator.startAutoSend(
@@ -181,6 +182,7 @@ class DailyQuoteWorker(
                     singleMessageMode = settings.singleMessageMode,
                     bcvRate = effectiveBcvRate,
                     differentialPercent = diff.percent,
+                    stepDelaySeconds = settings.autoSendStepDelaySeconds,
                 )
             }
         } else {

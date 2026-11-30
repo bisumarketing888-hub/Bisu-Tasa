@@ -143,6 +143,7 @@ class TasaBisuViewModel(application: Application) : AndroidViewModel(application
         val settings = _uiState.value.settings
         val readiness = AutomationReadiness(
             accessibilityEnabled = WhatsAppAutoSendService.isServiceEnabled(appContext),
+            accessibilityConnected = WhatsAppAutoSendService.isServiceConnected(),
             exactAlarmGranted = DailyScheduleManager.canScheduleExactAlarms(appContext),
             batteryUnrestricted = DailyScheduleManager.isIgnoringBatteryOptimizations(appContext),
             whatsAppInstalled = wa.anyInstalled,
@@ -202,6 +203,7 @@ class TasaBisuViewModel(application: Application) : AndroidViewModel(application
                         whatsAppAvailability = wa,
                         automationReadiness = AutomationReadiness(
                             accessibilityEnabled = WhatsAppAutoSendService.isServiceEnabled(appContext),
+                            accessibilityConnected = WhatsAppAutoSendService.isServiceConnected(),
                             exactAlarmGranted = DailyScheduleManager.canScheduleExactAlarms(appContext),
                             batteryUnrestricted = DailyScheduleManager.isIgnoringBatteryOptimizations(appContext),
                             whatsAppInstalled = wa.anyInstalled,
@@ -626,6 +628,48 @@ class TasaBisuViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun cleanSystemAndReset() {
+        AutoSendOrchestrator.resetSystemState()
+        pendingQuickAction = null
+        viewModelScope.launch {
+            val deletedFiles = QuoteCardGenerator.clearGeneratedCache(appContext)
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    isCheckingUpdate = false,
+                    bcvError = null,
+                    binanceError = null,
+                    waitingForStep2Prompt = false,
+                    cardBitmap = null,
+                    cardShareUri = null,
+                )
+            }
+            refreshSystemPermissionsStatus()
+
+            val current = _uiState.value
+            if (current.settings.scheduleEnabled) {
+                DailyScheduleManager.scheduleNextDailyWindow(appContext, current.settings)
+            }
+            if (current.bcvRateRaw > 0.0) {
+                regenerateCard()
+            }
+
+            val readiness = _uiState.value.automationReadiness
+            if (readiness.isAccessibilityPausedBySystem) {
+                showBanner(
+                    "Caché limpiada ($deletedFiles archivos). Android pausó Accesibilidad: desactiva y vuelve a activar Tasa Bisu.",
+                )
+            } else {
+                val filesNote = if (deletedFiles > 0) " ($deletedFiles archivos temporales)" else ""
+                showBanner("Sistema y caché limpiados$filesNote. Todo reiniciado y listo para enviar.")
+            }
+
+            if (RateScraperService.isNetworkConnected(appContext)) {
+                refreshRates(isInitial = true)
+            }
+        }
+    }
+
     fun startFullAutoSendNow() {
         viewModelScope.launch {
             refreshSystemPermissionsStatus()
@@ -635,11 +679,18 @@ class TasaBisuViewModel(application: Application) : AndroidViewModel(application
                 openAccessibilitySettings()
                 return@launch
             }
+            if (current.automationReadiness.isAccessibilityPausedBySystem) {
+                showBanner("Android pausó el servicio de Accesibilidad. Apaga y vuelve a encender 'Tasa Bisu' en Accesibilidad.")
+                openAccessibilitySettings()
+                return@launch
+            }
             if (current.settings.targetGroupName.isBlank()) {
                 showBanner("Escribe el nombre exacto de tu grupo destino en Programar.")
                 return@launch
             }
-            if (current.cardShareUri == null) {
+
+            // Always regenerate a fresh timestamped PNG right before sending so FileProvider URI is 100% valid
+            if (current.bcvRateRaw > 0.0 || current.cardShareUri == null) {
                 regenerateCard()
             }
             val ready = _uiState.value
@@ -659,15 +710,26 @@ class TasaBisuViewModel(application: Application) : AndroidViewModel(application
                 singleMessageMode = ready.settings.singleMessageMode,
                 bcvRate = ready.bcvRateRaw,
                 differentialPercent = ready.differential.percent,
+                stepDelaySeconds = ready.settings.autoSendStepDelaySeconds,
             )
             if (started) {
-                showBanner("Iniciando envío automático a \"${ready.settings.targetGroupName}\"...")
+                showBanner(
+                    "Iniciando envío paso a paso (${ready.settings.autoSendStepDelaySeconds}s) a \"${ready.settings.targetGroupName}\"...",
+                )
             }
         }
     }
 
     fun cancelAutoSend() {
         AutoSendOrchestrator.cancelJob()
+    }
+
+    fun updateAutoSendStepDelay(seconds: Int) {
+        viewModelScope.launch {
+            val clamped = seconds.coerceIn(2, 10)
+            settingsStore.updateAutoSendStepDelaySeconds(clamped)
+            showBanner("Pausa paso a paso ajustada a ${clamped}s entre cada acción")
+        }
     }
 
     fun updateSingleMessageMode(singleMessage: Boolean) {
