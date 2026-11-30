@@ -295,11 +295,14 @@ class WhatsAppAutoSendService : AccessibilityService() {
     ) {
         if (AutoSendOrchestrator.step1SendTapped) return
 
-        // CRITICAL SAFETY GUARD 1: If WhatsApp is already inside the Chat conversation screen
-        // (chat message entry exists and media preview toolbar does NOT), NEVER tap anything —
-        // the bottom-right button there is the Microphone (voice note recorder)!
-        val inChatScreen = findChatEntryInput(root, pkg) != null && !isStrictMediaPreviewScreen(root, pkg)
-        if (inChatScreen) {
+        // CRITICAL SAFETY GUARD 1: If WhatsApp has already entered the Chat conversation screen
+        // (e.g. ContactPicker sent directly or Media Preview already completed), NEVER tap
+        // anything in the chat (no Forward/Reenviar button, no Microphone). Mark complete cleanly!
+        if (isChatConversationScreen(root, pkg)) {
+            if (System.currentTimeMillis() - AutoSendOrchestrator.enteredMediaPreviewAtMs >= 1_200L) {
+                AutoSendOrchestrator.step1SendTapped = true
+                AutoSendOrchestrator.onStep1ImageSent()
+            }
             return
         }
 
@@ -444,15 +447,39 @@ class WhatsAppAutoSendService : AccessibilityService() {
         return false
     }
 
+    /**
+     * Returns true when WhatsApp is showing a Chat conversation window (never Media Preview or
+     * ContactPicker). Protects against ever tapping Forward (Reenviar) or Microphone inside Chat.
+     */
+    private fun isChatConversationScreen(root: AccessibilityNodeInfo, pkg: String): Boolean {
+        if (findChatEntryInput(root, pkg) != null) return true
+        val chatOnlyIds = listOf(
+            "$pkg:id/voice_note_btn",
+            "$pkg:id/conversation_contact_name",
+            "$pkg:id/conversation_contact",
+            "$pkg:id/input_attach_button",
+            "$pkg:id/forward",
+        )
+        for (id in chatOnlyIds) {
+            if (root.findAccessibilityNodeInfosByViewId(id)
+                    ?.any { it.isVisibleToUser && hasValidBounds(it) } == true
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
     private fun isStrictMediaPreviewScreen(root: AccessibilityNodeInfo, pkg: String): Boolean {
+        if (isChatConversationScreen(root, pkg)) return false
         if (findCaptionInput(root, pkg) != null) return true
         val mediaToolbarIds = listOf(
             "$pkg:id/crop",
             "$pkg:id/doodle",
-            "$pkg:id/text",
             "$pkg:id/hd_button",
             "$pkg:id/add_caption",
             "$pkg:id/send_media_btn",
+            "$pkg:id/media_composer_send_btn",
             "$pkg:id/media_preview_caption",
             "$pkg:id/caption_layout",
             "$pkg:id/media_preview_pager",
@@ -472,11 +499,11 @@ class WhatsAppAutoSendService : AccessibilityService() {
                 "anade un comentario",
                 "add a caption",
                 "calidad hd",
-                "hd",
                 "girar",
                 "rotate",
             ),
             rejectForbidden = false,
+            exactOrPrefixOnly = false,
         ) != null
     }
 
@@ -484,6 +511,7 @@ class WhatsAppAutoSendService : AccessibilityService() {
         val explicitIds = listOf(
             "$pkg:id/send",
             "$pkg:id/send_media_btn",
+            "$pkg:id/media_composer_send_btn",
         )
         for (id in explicitIds) {
             val match = root.findAccessibilityNodeInfosByViewId(id)
@@ -494,6 +522,7 @@ class WhatsAppAutoSendService : AccessibilityService() {
             root = root,
             keywords = listOf("enviar", "send"),
             rejectForbidden = true,
+            exactOrPrefixOnly = true,
         ) != null
     }
 
@@ -732,6 +761,7 @@ class WhatsAppAutoSendService : AccessibilityService() {
             root = root,
             keywords = listOf("buscar", "search"),
             rejectForbidden = false,
+            exactOrPrefixOnly = false,
         )
     }
 
@@ -751,18 +781,21 @@ class WhatsAppAutoSendService : AccessibilityService() {
     }
 
     private fun findCaptionInput(root: AccessibilityNodeInfo, pkg: String): AccessibilityNodeInfo? {
-        val ids = listOf(
+        val editableOnlyIds = listOf(
             "$pkg:id/caption",
             "$pkg:id/caption_entry",
             "$pkg:id/mention_entry",
-            "$pkg:id/add_caption",
             "$pkg:id/media_preview_caption",
         )
-        for (id in ids) {
+        for (id in editableOnlyIds) {
             root.findAccessibilityNodeInfosByViewId(id)
-                ?.firstOrNull { it.isVisibleToUser }
+                ?.firstOrNull { it.isVisibleToUser && isEditableNode(it) }
                 ?.let { return it }
         }
+        // Media Preview's clickable "Añade un comentario..." placeholder (never exists in Chat)
+        root.findAccessibilityNodeInfosByViewId("$pkg:id/add_caption")
+            ?.firstOrNull { it.isVisibleToUser }
+            ?.let { return it }
         return null
     }
 
@@ -786,6 +819,7 @@ class WhatsAppAutoSendService : AccessibilityService() {
             "$pkg:id/next_btn",
             "$pkg:id/next_button",
             "$pkg:id/send_media_btn",
+            "$pkg:id/media_composer_send_btn",
             "$pkg:id/fab",
         )
         for (id in ids) {
@@ -793,10 +827,12 @@ class WhatsAppAutoSendService : AccessibilityService() {
                 ?.firstOrNull { it.isEnabled && hasValidBounds(it) && !isForbiddenActionNode(it) }
                 ?.let { return it }
         }
+        // Strictly match exact/prefix Send or Next labels — NEVER "reenviar" or "forward"
         findFirstByContentDescription(
             root = root,
-            keywords = listOf("enviar", "send", "siguiente", "next", "reenviar", "forward", "listo", "done"),
+            keywords = listOf("enviar", "send", "siguiente", "next", "listo", "done"),
             rejectForbidden = true,
+            exactOrPrefixOnly = true,
         )?.let { return it }
 
         if (allowKeyboardAwareFabFallback) {
@@ -848,13 +884,19 @@ class WhatsAppAutoSendService : AccessibilityService() {
         root: AccessibilityNodeInfo,
         keywords: List<String>,
         rejectForbidden: Boolean,
+        exactOrPrefixOnly: Boolean = false,
     ): AccessibilityNodeInfo? {
         val allNodes = collectAllNodes(root)
         for (node in allNodes) {
             if (rejectForbidden && isForbiddenActionNode(node)) continue
             val desc = normalizeText(node.contentDescription?.toString().orEmpty())
             if (desc.isNotEmpty() && node.isEnabled && hasValidBounds(node)) {
-                if (keywords.any { kw -> desc == kw || desc.startsWith("$kw ") || desc.contains(kw) }) {
+                val matched = if (exactOrPrefixOnly) {
+                    keywords.any { kw -> desc == kw || desc.startsWith("$kw ") }
+                } else {
+                    keywords.any { kw -> desc == kw || desc.startsWith("$kw ") || desc.contains(kw) }
+                }
+                if (matched) {
                     return node
                 }
             }
@@ -913,6 +955,18 @@ class WhatsAppAutoSendService : AccessibilityService() {
             "grabacion",
             "nota de voz",
             "mensaje de voz",
+            "reenviar",
+            "forward",
+            "compartir",
+            "share",
+            "responder",
+            "reply",
+            "reaccionar",
+            "react",
+            "estado",
+            "status",
+            "historia",
+            "story",
             "camera",
             "camara",
             "attach",
@@ -922,7 +976,8 @@ class WhatsAppAutoSendService : AccessibilityService() {
             "sticker",
             "call",
             "llamar",
-            "video",
+            "video_call",
+            "videollamada",
             "pause",
             "pausar",
             "delete",
