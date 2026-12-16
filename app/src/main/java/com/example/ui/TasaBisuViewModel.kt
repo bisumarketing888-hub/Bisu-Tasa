@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.automation.AutoSendOrchestrator
 import com.example.automation.AutoSendStatus
+import com.example.automation.AutomationKeepAliveService
 import com.example.automation.WhatsAppAutoSendService
 import com.example.data.local.AppDatabase
 import com.example.data.local.RateHistoryEntity
@@ -123,8 +124,22 @@ class TasaBisuViewModel(application: Application) : AndroidViewModel(application
         DailyScheduleManager.ensureNotificationChannel(appContext)
         observePersistence()
         observeAutoSendStatus()
+        observeLiveServiceStatus()
         refreshSystemPermissionsStatus()
         refreshRates(isInitial = true)
+    }
+
+    private fun observeLiveServiceStatus() {
+        viewModelScope.launch {
+            combine(
+                WhatsAppAutoSendService.isConnectedFlow,
+                AutomationKeepAliveService.isRunningFlow,
+            ) { connected, keepAlive ->
+                connected to keepAlive
+            }.collect {
+                refreshSystemPermissionsStatus()
+            }
+        }
     }
 
     private fun observeAutoSendStatus() {
@@ -144,6 +159,7 @@ class TasaBisuViewModel(application: Application) : AndroidViewModel(application
         val readiness = AutomationReadiness(
             accessibilityEnabled = WhatsAppAutoSendService.isServiceEnabled(appContext),
             accessibilityConnected = WhatsAppAutoSendService.isServiceConnected(),
+            keepAliveActive = AutomationKeepAliveService.isRunning(),
             exactAlarmGranted = DailyScheduleManager.canScheduleExactAlarms(appContext),
             batteryUnrestricted = DailyScheduleManager.isIgnoringBatteryOptimizations(appContext),
             whatsAppInstalled = wa.anyInstalled,
@@ -204,6 +220,7 @@ class TasaBisuViewModel(application: Application) : AndroidViewModel(application
                         automationReadiness = AutomationReadiness(
                             accessibilityEnabled = WhatsAppAutoSendService.isServiceEnabled(appContext),
                             accessibilityConnected = WhatsAppAutoSendService.isServiceConnected(),
+                            keepAliveActive = AutomationKeepAliveService.isRunning(),
                             exactAlarmGranted = DailyScheduleManager.canScheduleExactAlarms(appContext),
                             batteryUnrestricted = DailyScheduleManager.isIgnoringBatteryOptimizations(appContext),
                             whatsAppInstalled = wa.anyInstalled,
@@ -211,6 +228,9 @@ class TasaBisuViewModel(application: Application) : AndroidViewModel(application
                         ),
                     )
                 }
+
+                // Keep persistent Foreground Keep-Alive service synced with current schedule/group
+                AutomationKeepAliveService.sync(appContext, settings)
 
                 if (templateChanged || (current.cardBitmap == null && effectiveBcv > 0.0)) {
                     regenerateCard()
@@ -603,8 +623,17 @@ class TasaBisuViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun updateTargetGroup(name: String) {
+        val cleaned = name.trim()
         viewModelScope.launch {
-            settingsStore.updateTargetGroup(name)
+            settingsStore.updateTargetGroup(cleaned)
+            val updated = settingsStore.getSettingsSnapshot()
+            AutomationKeepAliveService.sync(appContext, updated)
+            refreshSystemPermissionsStatus()
+            if (cleaned.isNotBlank()) {
+                showBanner("Grupo destino incrustado: \"$cleaned\"")
+            } else {
+                showBanner("Grupo destino vaciado. Ingresa un grupo para activar el envío automático.")
+            }
         }
     }
 
@@ -620,9 +649,11 @@ class TasaBisuViewModel(application: Application) : AndroidViewModel(application
             val updated = settingsStore.getSettingsSnapshot()
             if (enabled) {
                 DailyScheduleManager.scheduleNextDailyWindow(appContext, updated)
+                AutomationKeepAliveService.sync(appContext, updated)
                 showBanner("Preparación automática activada (${DailyScheduleManager.formatWindowLabel(updated)})")
             } else {
                 DailyScheduleManager.cancelScheduledWindow(appContext)
+                AutomationKeepAliveService.stop(appContext)
                 showBanner("Programación automática pausada")
             }
         }
@@ -649,6 +680,7 @@ class TasaBisuViewModel(application: Application) : AndroidViewModel(application
             val current = _uiState.value
             if (current.settings.scheduleEnabled) {
                 DailyScheduleManager.scheduleNextDailyWindow(appContext, current.settings)
+                AutomationKeepAliveService.sync(appContext, current.settings)
             }
             if (current.bcvRateRaw > 0.0) {
                 regenerateCard()
@@ -673,19 +705,28 @@ class TasaBisuViewModel(application: Application) : AndroidViewModel(application
     fun startFullAutoSendNow() {
         viewModelScope.launch {
             refreshSystemPermissionsStatus()
-            val current = _uiState.value
-            if (!current.automationReadiness.accessibilityEnabled) {
+            val initial = _uiState.value
+            if (!initial.automationReadiness.accessibilityEnabled) {
                 showBanner("Primero activa 'Tasa Bisu · Auto-Envío WhatsApp' en Accesibilidad.")
                 openAccessibilitySettings()
                 return@launch
             }
-            if (current.automationReadiness.isAccessibilityPausedBySystem) {
-                showBanner("Android pausó el servicio de Accesibilidad. Apaga y vuelve a encender 'Tasa Bisu' en Accesibilidad.")
-                openAccessibilitySettings()
-                return@launch
+            if (initial.automationReadiness.isAccessibilityPausedBySystem) {
+                // Give Android a brief window in case the AccessibilityService is finishing rebinding
+                val connected = WhatsAppAutoSendService.waitForServiceConnection(
+                    context = appContext,
+                    timeoutMs = 2_000L,
+                )
+                refreshSystemPermissionsStatus()
+                if (!connected) {
+                    showBanner("Android pausó el servicio de Accesibilidad. Apaga y vuelve a encender 'Tasa Bisu' en Accesibilidad.")
+                    openAccessibilitySettings()
+                    return@launch
+                }
             }
+            val current = _uiState.value
             if (current.settings.targetGroupName.isBlank()) {
-                showBanner("Escribe el nombre exacto de tu grupo destino en Programar.")
+                showBanner("Escribe y guarda el nombre exacto de tu grupo destino en Programar.")
                 return@launch
             }
 
@@ -748,9 +789,11 @@ class TasaBisuViewModel(application: Application) : AndroidViewModel(application
     fun updateAutoSendEnabled(enabled: Boolean) {
         viewModelScope.launch {
             settingsStore.updateAutoSendEnabled(enabled)
+            val updated = settingsStore.getSettingsSnapshot()
+            AutomationKeepAliveService.sync(appContext, updated)
             showBanner(
                 if (enabled) {
-                    "Envío 100% automático activado para las ${DailyScheduleManager.formatClockTime(_uiState.value.settings.exactSendHour, _uiState.value.settings.exactSendMinute)}"
+                    "Envío 100% automático activado para las ${DailyScheduleManager.formatClockTime(updated.exactSendHour, updated.exactSendMinute)}"
                 } else {
                     "Envío desatendido pausado (solo notificación)"
                 },
@@ -764,6 +807,7 @@ class TasaBisuViewModel(application: Application) : AndroidViewModel(application
             val updated = settingsStore.getSettingsSnapshot()
             if (updated.scheduleEnabled) {
                 DailyScheduleManager.scheduleNextDailyWindow(appContext, updated)
+                AutomationKeepAliveService.sync(appContext, updated)
             }
             showBanner("Hora de auto-envío actualizada: ${DailyScheduleManager.formatClockTime(hour, minute)}")
         }

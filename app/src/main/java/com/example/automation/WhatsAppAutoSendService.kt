@@ -15,6 +15,10 @@ import android.text.TextUtils
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.text.Normalizer
 
 /**
@@ -54,12 +58,16 @@ class WhatsAppAutoSendService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        _isConnectedFlow.value = true
+        // Immediately sync the Keep-Alive Foreground Service so Xiaomi HyperOS keeps this session resident
+        AutomationKeepAliveService.syncFromBackground(applicationContext)
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         stopActivePollingLoop()
         if (instance === this) {
             instance = null
+            _isConnectedFlow.value = false
         }
         return super.onUnbind(intent)
     }
@@ -68,6 +76,7 @@ class WhatsAppAutoSendService : AccessibilityService() {
         stopActivePollingLoop()
         if (instance === this) {
             instance = null
+            _isConnectedFlow.value = false
         }
         super.onDestroy()
     }
@@ -262,10 +271,11 @@ class WhatsAppAutoSendService : AccessibilityService() {
         // 5. If group isn't visible yet, type the group name into the Search bar and wait calmly
         if (searchEditText != null) {
             if (!AutoSendOrchestrator.searchTextTypedInCurrentPhase) {
+                val queryText = buildSearchQuery(groupName)
                 val args = Bundle().apply {
                     putCharSequence(
                         AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                        groupName,
+                        queryText,
                     )
                 }
                 if (searchEditText.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
@@ -569,6 +579,7 @@ class WhatsAppAutoSendService : AccessibilityService() {
         allowSingleResultFallback: Boolean,
     ): AccessibilityNodeInfo? {
         val normalizedTarget = normalizeText(groupName)
+        val alphaTarget = normalizeAlphaNumeric(groupName)
         val screen = Rect()
         root.getBoundsInScreen(screen)
         val maxRowBottomY = (screen.height() * 0.90f).toInt()
@@ -592,19 +603,24 @@ class WhatsAppAutoSendService : AccessibilityService() {
                 rect.height() > 12
         }
 
-        // 1. Exact normalized match on contact/group row name
+        // 1. Exact normalized match on contact/group row name (full or emoji-stripped)
         textCandidates.firstOrNull { node ->
-            normalizeText(node.text?.toString().orEmpty()) == normalizedTarget &&
-                !isSectionHeader(node.text?.toString().orEmpty())
+            val raw = node.text?.toString().orEmpty()
+            !isSectionHeader(raw) && (
+                normalizeText(raw) == normalizedTarget ||
+                    (alphaTarget.length >= 3 && normalizeAlphaNumeric(raw) == alphaTarget)
+                )
         }?.let { return findRowContainerOrSelf(it, minTopY) }
 
         // 2. Partial normalized match (handles emojis or prefixes like "COTIZACIÓN DE BISU 888📊📈")
         textCandidates.firstOrNull { node ->
             val raw = node.text?.toString().orEmpty()
             val norm = normalizeText(raw)
-            !isSectionHeader(raw) &&
-                norm.length >= 2 &&
-                (norm.contains(normalizedTarget) || normalizedTarget.contains(norm))
+            val alpha = normalizeAlphaNumeric(raw)
+            !isSectionHeader(raw) && (
+                (norm.length >= 2 && (norm.contains(normalizedTarget) || normalizedTarget.contains(norm))) ||
+                    (alphaTarget.length >= 3 && alpha.length >= 3 && (alpha.contains(alphaTarget) || alphaTarget.contains(alpha)))
+                )
         }?.let { return findRowContainerOrSelf(it, minTopY) }
 
         // 3. Known ContactPicker row view IDs (even if text didn't match exact spelling)
@@ -929,6 +945,31 @@ class WhatsAppAutoSendService : AccessibilityService() {
         return decomposed.replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
     }
 
+    /**
+     * Strips emojis and special symbols keeping only normalized letters, digits, and single spaces.
+     * Prevents WhatsApp search or Accessibility text mismatches caused by emojis (e.g. 📊📈).
+     */
+    private fun normalizeAlphaNumeric(input: String): String {
+        return normalizeText(input)
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    /**
+     * Builds a clean search query for WhatsApp Business ContactPicker.
+     * If the group name contains emojis alongside readable text (e.g. "COTIZACIÓN DE BISU 888📊📈"),
+     * strips trailing/embedded emojis so WhatsApp's search box always matches the group reliably.
+     */
+    private fun buildSearchQuery(groupName: String): String {
+        val trimmed = groupName.trim()
+        val stripped = trimmed
+            .replace(Regex("[\\p{So}\\p{Cs}\\uFE0F\\u200D]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return if (stripped.length >= 3) stripped else trimmed
+    }
+
     private fun clickNodeOrParent(node: AccessibilityNodeInfo): Boolean {
         var current: AccessibilityNodeInfo? = node
         var depth = 0
@@ -991,11 +1032,33 @@ class WhatsAppAutoSendService : AccessibilityService() {
         var instance: WhatsAppAutoSendService? = null
             private set
 
+        private val _isConnectedFlow = MutableStateFlow(false)
+        val isConnectedFlow: StateFlow<Boolean> = _isConnectedFlow.asStateFlow()
+
         /**
          * Returns true only when Android currently has a live, bound instance of the
          * AccessibilityService (detects when HyperOS/Android paused or killed the service).
          */
         fun isServiceConnected(): Boolean = instance != null
+
+        /**
+         * When waking up from overnight sleep at 9:00 AM, Android may take a few hundred milliseconds
+         * to bind [WhatsAppAutoSendService] after spawning the process. This helper waits calmly up
+         * to [timeoutMs] whenever the service is enabled in system settings before giving up.
+         */
+        suspend fun waitForServiceConnection(
+            context: Context,
+            timeoutMs: Long = 5_000L,
+        ): Boolean {
+            if (isServiceConnected()) return true
+            if (!isServiceEnabled(context)) return false
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadline) {
+                if (isServiceConnected()) return true
+                delay(250L)
+            }
+            return isServiceConnected()
+        }
 
         fun isServiceEnabled(context: Context): Boolean {
             if (instance != null) return true

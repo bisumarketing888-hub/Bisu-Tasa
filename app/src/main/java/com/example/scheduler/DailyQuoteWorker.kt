@@ -1,6 +1,8 @@
 package com.example.scheduler
 
 import android.content.Context
+import android.content.pm.ServiceInfo
+import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
@@ -8,6 +10,7 @@ import androidx.work.WorkerParameters
 import com.example.BuildConfig
 import com.example.R
 import com.example.automation.AutoSendOrchestrator
+import com.example.automation.AutomationKeepAliveService
 import com.example.automation.WhatsAppAutoSendService
 import com.example.data.local.AppDatabase
 import com.example.data.local.RateHistoryEntity
@@ -39,7 +42,11 @@ class DailyQuoteWorker(
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .build()
-        return ForegroundInfo(8889, notification)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(8889, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            ForegroundInfo(8889, notification)
+        }
     }
 
     override suspend fun doWork(): Result = coroutineScope {
@@ -164,13 +171,23 @@ class DailyQuoteWorker(
         }
         val diffMessage = RateCalculator.buildDifferentialMessage(diff.percent)
 
-        // Trigger hands-free WhatsApp Business auto-send if configured & Accessibility is active
-        val startedAutoSend = if (
+        // Ensure Keep-Alive stays active and wait briefly if Android is still binding AccessibilityService
+        AutomationKeepAliveService.sync(applicationContext, settings)
+        val accessibilityReady = if (
             settings.autoSendEnabled &&
             settings.targetGroupName.isNotBlank() &&
-            WhatsAppAutoSendService.isServiceEnabled(applicationContext) &&
-            WhatsAppAutoSendService.isServiceConnected()
+            WhatsAppAutoSendService.isServiceEnabled(applicationContext)
         ) {
+            WhatsAppAutoSendService.waitForServiceConnection(
+                context = applicationContext,
+                timeoutMs = 5_000L,
+            )
+        } else {
+            false
+        }
+
+        // Trigger hands-free WhatsApp Business auto-send if configured & Accessibility is active
+        val startedAutoSend = if (accessibilityReady) {
             withContext(Dispatchers.Main) {
                 AutoSendOrchestrator.startAutoSend(
                     context = applicationContext,

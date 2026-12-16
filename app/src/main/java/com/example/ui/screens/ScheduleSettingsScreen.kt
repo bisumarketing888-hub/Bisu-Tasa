@@ -173,21 +173,26 @@ fun ScheduleSettingsScreen(
                 }
             }
 
-            // 1. One-Time Device Setup Checklist (Accessibility + Battery + Exact Alarms)
+            // 1. One-Time Device Setup Checklist (Accessibility + Battery + Exact Alarms + Target Group)
             item {
                 SettingsSectionCard(
                     title = "Configuración Única (${automationReadiness.completedStepsCount}/4)",
-                    subtitle = "Concede estos permisos una sola vez para que envíe sin tocar el teléfono.",
+                    subtitle = "Concede estos permisos una sola vez. El servicio permanente evita que HyperOS cierre la sesión.",
                     icon = Icons.Rounded.AccessibilityNew,
                 ) {
                     val accessibilityFullyActive =
                         automationReadiness.accessibilityEnabled && automationReadiness.accessibilityConnected
                     ChecklistActionRow(
                         title = "1. Accesibilidad · Auto-Envío WhatsApp",
-                        subtitle = if (automationReadiness.isAccessibilityPausedBySystem) {
-                            "Android pausó el servicio en segundo plano. Apágalo y vuelve a encenderlo."
-                        } else {
-                            "Busca tu grupo paso a paso y envía la foto + BCV + diferencial sin errores"
+                        subtitle = when {
+                            accessibilityFullyActive && automationReadiness.keepAliveActive ->
+                                "Sesión permanente activa en segundo plano (protegida contra HyperOS)"
+                            accessibilityFullyActive ->
+                                "Conectado y listo para buscar el grupo y enviar sin intervención"
+                            automationReadiness.isAccessibilityPausedBySystem ->
+                                "Android pausó el servicio en segundo plano. Apágalo y vuelve a encenderlo."
+                            else ->
+                                "Busca tu grupo paso a paso y envía la foto + BCV + diferencial sin errores"
                         },
                         isReady = accessibilityFullyActive,
                         actionLabel = if (automationReadiness.isAccessibilityPausedBySystem) "Reactivar" else "Activar",
@@ -205,12 +210,30 @@ fun ScheduleSettingsScreen(
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     ChecklistActionRow(
-                        title = "3. Alarmas exactas (8:50–8:59 AM)",
-                        subtitle = "Dispara puntualmente a la hora elegida antes de las 9:00 AM",
+                        title = "3. Alarmas exactas (${
+                            DailyScheduleManager.formatClockTime(
+                                settings.exactSendHour,
+                                settings.exactSendMinute,
+                            )
+                        })",
+                        subtitle = "Dispara puntualmente a la hora elegida (Lunes a Sábado)",
                         isReady = automationReadiness.exactAlarmGranted,
                         actionLabel = "Activar",
                         onAction = onOpenExactAlarmSettings,
                         testTag = "setup_exact_alarm_button",
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    ChecklistActionRow(
+                        title = "4. Grupo destino incrustado",
+                        subtitle = if (settings.targetGroupName.isNotBlank()) {
+                            "Fijado en: ${settings.targetGroupName}"
+                        } else {
+                            "Escribe y guarda tu grupo destino abajo para enviar automáticamente"
+                        },
+                        isReady = automationReadiness.groupConfigured,
+                        actionLabel = "Pendiente",
+                        onAction = {},
+                        testTag = "setup_group_status",
                     )
 
                     Spacer(modifier = Modifier.height(4.dp))
@@ -233,7 +256,7 @@ fun ScheduleSettingsScreen(
                                 modifier = Modifier.size(18.dp),
                             )
                             Text(
-                                text = "No necesitas dejar la pantalla encendida ni la app abierta toda la noche. Solo deja el bloqueo en 'Ninguno' (sin PIN/patrón) y activa en Xiaomi HyperOS: Inicio automático en segundo plano + Otros permisos → Mostrar ventanas emergentes en segundo plano.",
+                                text = "Tasa Bisu mantiene una notificación silenciosa permanente para que HyperOS no cierre Accesibilidad. Deja el bloqueo en 'Ninguno' (sin PIN/patrón) y activa en HyperOS: Inicio automático en segundo plano + Mostrar ventanas emergentes en segundo plano.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
@@ -275,27 +298,97 @@ fun ScheduleSettingsScreen(
 
             // 2. Target WhatsApp Business Group Card
             item {
+                val trimmedInput = groupInput.trim()
+                val hasUnsavedGroupChanges = trimmedInput != settings.targetGroupName
                 SettingsSectionCard(
                     title = "Grupo Destino en WhatsApp Business",
-                    subtitle = "Escribe el nombre EXACTO del grupo tal como aparece en tu WhatsApp Business.",
+                    subtitle = "Incrusta el nombre del grupo tal como aparece en WhatsApp Business y pulsa Guardar.",
                     icon = Icons.Rounded.Groups,
                 ) {
+                    if (settings.targetGroupName.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = WhatsAppGreen,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = "Grupo incrustado: ${settings.targetGroupName}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                            }
+                        }
+                    }
+
                     OutlinedTextField(
                         value = groupInput,
-                        onValueChange = {
-                            groupInput = it
-                            onUpdateTargetGroup(it)
-                        },
-                        label = { Text("Nombre exacto del grupo destino") },
+                        onValueChange = { groupInput = it },
+                        label = { Text("Nombre del grupo destino") },
                         placeholder = { Text(DispatchSettings.DEFAULT_TARGET_GROUP) },
                         supportingText = {
-                            Text("Ya viene preconfigurado con COTIZACIÓN DE BISU 888📊📈 para todo el equipo.")
+                            Text(
+                                if (hasUnsavedGroupChanges) {
+                                    "Toca 'Guardar grupo destino' para fijar este grupo."
+                                } else {
+                                    "Guardado permanentemente. Se usará automáticamente cada día a las ${
+                                        DailyScheduleManager.formatClockTime(
+                                            settings.exactSendHour,
+                                            settings.exactSendMinute,
+                                        )
+                                    }."
+                                },
+                            )
                         },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("target_group_input"),
                     )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Button(
+                            onClick = { onUpdateTargetGroup(trimmedInput) },
+                            enabled = hasUnsavedGroupChanges && trimmedInput.isNotBlank(),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("save_target_group_button"),
+                        ) {
+                            Text(
+                                if (hasUnsavedGroupChanges) {
+                                    "Guardar grupo destino"
+                                } else {
+                                    "Grupo guardado ✓"
+                                },
+                            )
+                        }
+                        if (settings.targetGroupName != DispatchSettings.DEFAULT_TARGET_GROUP) {
+                            OutlinedButton(
+                                onClick = {
+                                    groupInput = DispatchSettings.DEFAULT_TARGET_GROUP
+                                    onUpdateTargetGroup(DispatchSettings.DEFAULT_TARGET_GROUP)
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.testTag("reset_target_group_button"),
+                            ) {
+                                Text("BISU 888")
+                            }
+                        }
+                    }
 
                     Text(
                         text = "Aplicación destino:",

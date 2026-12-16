@@ -10,6 +10,7 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
+import com.example.automation.AutomationKeepAliveService
 import com.example.data.local.SettingsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,21 +25,28 @@ class DailyScheduleReceiver : BroadcastReceiver() {
 
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val settingsStore = SettingsStore(context.applicationContext)
+                val appCtx = context.applicationContext
+                val settingsStore = SettingsStore(appCtx)
                 val settings = settingsStore.getSettingsSnapshot()
 
                 when (action) {
-                    Intent.ACTION_BOOT_COMPLETED -> {
+                    Intent.ACTION_BOOT_COMPLETED,
+                    Intent.ACTION_LOCKED_BOOT_COMPLETED,
+                    Intent.ACTION_MY_PACKAGE_REPLACED -> {
                         if (settings.scheduleEnabled) {
                             DailyScheduleManager.scheduleNextDailyWindow(
-                                context = context.applicationContext,
+                                context = appCtx,
                                 settings = settings,
                                 forceNextDay = false,
                             )
+                            AutomationKeepAliveService.sync(appCtx, settings)
                         }
                     }
 
                     DailyScheduleManager.ACTION_DAILY_QUOTE_FETCH -> {
+                        // Ensure persistent Keep-Alive service is active during the 9:00 AM dispatch
+                        AutomationKeepAliveService.sync(appCtx, settings)
+
                         // Enqueue expedited network-aware worker (runs immediately over Wi-Fi or mobile data)
                         val constraints = Constraints.Builder()
                             .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -52,7 +60,7 @@ class DailyScheduleReceiver : BroadcastReceiver() {
                                 TimeUnit.SECONDS,
                             )
                             .build()
-                        WorkManager.getInstance(context.applicationContext)
+                        WorkManager.getInstance(appCtx)
                             .enqueueUniqueWork(
                                 "daily_bcv_quote_work",
                                 ExistingWorkPolicy.REPLACE,
@@ -62,7 +70,7 @@ class DailyScheduleReceiver : BroadcastReceiver() {
                         // Schedule tomorrow's alarm automatically
                         if (settings.scheduleEnabled) {
                             DailyScheduleManager.scheduleNextDailyWindow(
-                                context = context.applicationContext,
+                                context = appCtx,
                                 settings = settings,
                                 forceNextDay = true,
                             )

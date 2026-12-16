@@ -941,6 +941,7 @@ private fun WhatsAppDispatchPanel(
                 ) {
                     Text(
                         text = when {
+                            accessibilityActive && readiness.keepAliveActive -> "Sesión Activa ✓"
                             accessibilityActive -> "Auto-Envío ✓"
                             readiness.isAccessibilityPausedBySystem -> "Reactivar Auto"
                             else -> "Activar Auto"

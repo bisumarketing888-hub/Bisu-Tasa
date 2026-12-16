@@ -66,11 +66,11 @@ class SettingsStore(private val context: Context) {
         val preferred = PreferredWhatsAppApp.entries.firstOrNull { it.packageName == pkg }
             ?: PreferredWhatsAppApp.WHATSAPP_BUSINESS
 
-        val savedGroup = prefs[Keys.TARGET_GROUP]?.trim().orEmpty()
-        val effectiveGroup = if (savedGroup.isBlank() || savedGroup == "Grupo Diferencial Bisu") {
-            DispatchSettings.DEFAULT_TARGET_GROUP
-        } else {
-            savedGroup
+        val savedGroup = prefs[Keys.TARGET_GROUP]
+        val effectiveGroup = when {
+            savedGroup == null || savedGroup.trim() == "Grupo Diferencial Bisu" ->
+                DispatchSettings.DEFAULT_TARGET_GROUP
+            else -> savedGroup.trim()
         }
         val defaultRepo = BuildConfig.DEFAULT_GITHUB_REPO.ifBlank {
             DispatchSettings.DEFAULT_GITHUB_REPO

@@ -78,6 +78,7 @@ data class DispatchSettings(
 data class AutomationReadiness(
     val accessibilityEnabled: Boolean = false,
     val accessibilityConnected: Boolean = false,
+    val keepAliveActive: Boolean = false,
     val exactAlarmGranted: Boolean = false,
     val batteryUnrestricted: Boolean = false,
     val whatsAppInstalled: Boolean = false,
