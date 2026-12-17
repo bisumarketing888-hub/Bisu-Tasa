@@ -50,33 +50,36 @@ object QuoteCardGenerator {
         val w = mutable.width.toFloat()
         val h = mutable.height.toFloat()
 
-        // Sample pure black background inside the template so masking blends invisibly
-        val sampleX = (w * 0.50f).toInt().coerceIn(0, mutable.width - 1)
-        val sampleY = (h * 0.43f).toInt().coerceIn(0, mutable.height - 1)
-        val maskColor = if (customTemplateUri.isBlank()) PURE_BLACK else mutable.getPixel(sampleX, sampleY)
-
-        val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = maskColor
-            style = Paint.Style.FILL
-        }
-
-        // 1. Cleanly cover old date band (25/11/2026) without touching 9:00AM-6:00PM or Cotización
+        // 1. Date region (covers old 25/11/2026 without touching 9:00AM-6:00PM or Cotización)
         val dateMaskRect = RectF(
             w * 0.30f,
             h * 0.236f,
             w * 0.70f,
             h * 0.285f,
         )
-        canvas.drawRect(dateMaskRect, maskPaint)
 
-        // 2. Cleanly cover old rate band (Bs.922,56) inside inner gold border lines
+        // 2. Rate region (covers old Bs.922,56 inside inner gold border lines)
         val rateMaskRect = RectF(
             w * 0.098f,
             h * 0.438f,
             w * 0.902f,
             h * 0.638f,
         )
-        canvas.drawRect(rateMaskRect, maskPaint)
+
+        if (customTemplateUri.isBlank()) {
+            // Bundled template has pure black #000000 background with baked-in sample date & rate
+            val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = PURE_BLACK
+                style = Paint.Style.FILL
+            }
+            canvas.drawRect(dateMaskRect, maskPaint)
+            canvas.drawRect(rateMaskRect, maskPaint)
+        } else {
+            // Custom template: only erase if old text actually exists in the region, and blend
+            // seamlessly with surrounding gradient pixels so NO rectangular highlight ever appears.
+            eraseRegionSeamlesslyIfNeeded(mutable, dateMaskRect)
+            eraseRegionSeamlesslyIfNeeded(mutable, rateMaskRect)
+        }
 
         // Load bundled Montserrat font for faithful geometric match
         val montserratBase = runCatching {
@@ -240,5 +243,152 @@ object QuoteCardGenerator {
             R.drawable.bcv_template_base,
             options,
         ) ?: Bitmap.createBitmap(873, 875, Bitmap.Config.ARGB_8888)
+    }
+
+    /**
+     * Erases old baked-in text inside [rect] on a custom template ONLY when contrasting text
+     * pixels are actually detected. If the custom template already has a clean/blank space for
+     * the date or rate, leaves the background 100% untouched. When old text IS present, fills
+     * each row by smoothly interpolating the clean background pixels sampled just outside the
+     * left and right edges of [rect] with feathered borders so no visible box ever appears.
+     */
+    private fun eraseRegionSeamlesslyIfNeeded(bitmap: Bitmap, rect: RectF) {
+        val bw = bitmap.width
+        val bh = bitmap.height
+        val left = rect.left.toInt().coerceIn(0, bw - 1)
+        val top = rect.top.toInt().coerceIn(0, bh - 1)
+        val right = rect.right.toInt().coerceIn(left + 1, bw)
+        val bottom = rect.bottom.toInt().coerceIn(top + 1, bh)
+        val rw = right - left
+        val rh = bottom - top
+        if (rw <= 2 || rh <= 2) return
+
+        // Sample clean background luminance along the top & bottom perimeter of the rect
+        val borderSamples = IntArray(40)
+        var sampleCount = 0
+        val topSampleY = (top - 3).coerceAtLeast(0)
+        val bottomSampleY = (bottom + 2).coerceAtMost(bh - 1)
+        for (i in 0 until 20) {
+            val sx = left + ((rw - 1) * i) / 19
+            borderSamples[sampleCount++] = pixelLuminance(bitmap.getPixel(sx, topSampleY))
+            borderSamples[sampleCount++] = pixelLuminance(bitmap.getPixel(sx, bottomSampleY))
+        }
+        borderSamples.sort(0, sampleCount)
+        // Use lower-quartile luminance so occasional stars/sparkles don't skew the background level
+        val bgLuminance = borderSamples[sampleCount / 4]
+
+        val pixels = IntArray(rw * rh)
+        bitmap.getPixels(pixels, 0, rw, left, top, rw, rh)
+
+        // Check if old text actually exists inside this region
+        var brightPixels = 0
+        val threshold = bgLuminance + 42
+        for (p in pixels) {
+            if (pixelLuminance(p) > threshold) {
+                brightPixels++
+            }
+        }
+        // If less than 0.5% of the area has bright text pixels, the template is already clean -> skip!
+        if (brightPixels * 200 < pixels.size) return
+
+        // Precompute clean left/right background color for each row from pixels just outside the rect
+        val featherPx = 6f
+        val leftEdgeColors = IntArray(rh)
+        val rightEdgeColors = IntArray(rh)
+        for (row in 0 until rh) {
+            val y = top + row
+            leftEdgeColors[row] = sampleCleanStripColor(
+                bitmap = bitmap,
+                startX = (left - 10).coerceAtLeast(0),
+                endX = (left - 1).coerceAtLeast(0),
+                y = y,
+                fallbackLum = bgLuminance,
+            )
+            rightEdgeColors[row] = sampleCleanStripColor(
+                bitmap = bitmap,
+                startX = right.coerceAtMost(bw - 1),
+                endX = (right + 9).coerceAtMost(bw - 1),
+                y = y,
+                fallbackLum = bgLuminance,
+            )
+        }
+
+        val maxRowF = (rw - 1).coerceAtLeast(1).toFloat()
+        for (row in 0 until rh) {
+            val rowOffset = row * rw
+            val cLeft = leftEdgeColors[row]
+            val cRight = rightEdgeColors[row]
+            val edgeAlphaY = minOf(
+                (row + 1) / featherPx,
+                (rh - row) / featherPx,
+                1f,
+            )
+            for (col in 0 until rw) {
+                val tx = col / maxRowF
+                val fillColor = lerpColor(cLeft, cRight, tx)
+                val edgeAlphaX = minOf(
+                    (col + 1) / featherPx,
+                    (rw - col) / featherPx,
+                    1f,
+                )
+                val alpha = minOf(edgeAlphaX, edgeAlphaY)
+                pixels[rowOffset + col] = if (alpha >= 0.99f) {
+                    fillColor
+                } else {
+                    lerpColor(pixels[rowOffset + col], fillColor, alpha)
+                }
+            }
+        }
+        bitmap.setPixels(pixels, 0, rw, left, top, rw, rh)
+    }
+
+    private fun sampleCleanStripColor(
+        bitmap: Bitmap,
+        startX: Int,
+        endX: Int,
+        y: Int,
+        fallbackLum: Int,
+    ): Int {
+        val lo = minOf(startX, endX)
+        val hi = maxOf(startX, endX)
+        var bestColor = bitmap.getPixel(lo, y)
+        var bestDiff = Int.MAX_VALUE
+        var rSum = 0
+        var gSum = 0
+        var bSum = 0
+        var count = 0
+        for (x in lo..hi) {
+            val c = bitmap.getPixel(x, y)
+            val lum = pixelLuminance(c)
+            val diff = kotlin.math.abs(lum - fallbackLum)
+            if (diff < bestDiff) {
+                bestDiff = diff
+                bestColor = c
+            }
+            if (lum <= fallbackLum + 32) {
+                rSum += Color.red(c)
+                gSum += Color.green(c)
+                bSum += Color.blue(c)
+                count++
+            }
+        }
+        return if (count > 0) {
+            Color.rgb(rSum / count, gSum / count, bSum / count)
+        } else {
+            bestColor
+        }
+    }
+
+    private fun pixelLuminance(color: Int): Int {
+        return (Color.red(color) * 299 + Color.green(color) * 587 + Color.blue(color) * 114) / 1000
+    }
+
+    private fun lerpColor(c1: Int, c2: Int, t: Float): Int {
+        val clamped = t.coerceIn(0f, 1f)
+        val inv = 1f - clamped
+        val r = (Color.red(c1) * inv + Color.red(c2) * clamped).toInt().coerceIn(0, 255)
+        val g = (Color.green(c1) * inv + Color.green(c2) * clamped).toInt().coerceIn(0, 255)
+        val b = (Color.blue(c1) * inv + Color.blue(c2) * clamped).toInt().coerceIn(0, 255)
+        return Color.rgb(r, g, b)
     }
 }
