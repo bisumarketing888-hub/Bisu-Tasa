@@ -246,11 +246,15 @@ object QuoteCardGenerator {
     }
 
     /**
-     * Erases old baked-in text inside [rect] on a custom template ONLY when contrasting text
+     * Erases old baked-in text inside [rect] on a custom template ONLY when high-contrast text
      * pixels are actually detected. If the custom template already has a clean/blank space for
-     * the date or rate, leaves the background 100% untouched. When old text IS present, fills
-     * each row by smoothly interpolating the clean background pixels sampled just outside the
-     * left and right edges of [rect] with feathered borders so no visible box ever appears.
+     * the date or rate, leaves the background 100% untouched.
+     *
+     * When old text IS present, reconstructs the background using VERTICAL column-by-column
+     * interpolation from clean pixels just above and below [rect] (rejecting bright text/gold
+     * graphics and smoothly bridging gaps + horizontal smoothing). This faithfully preserves
+     * centered radial gradients (brighter in the center, darker near the edges) without ever
+     * creating a dark or light rectangular box.
      */
     private fun eraseRegionSeamlesslyIfNeeded(bitmap: Bitmap, rect: RectF) {
         val bw = bitmap.width
@@ -274,58 +278,62 @@ object QuoteCardGenerator {
             borderSamples[sampleCount++] = pixelLuminance(bitmap.getPixel(sx, bottomSampleY))
         }
         borderSamples.sort(0, sampleCount)
-        // Use lower-quartile luminance so occasional stars/sparkles don't skew the background level
         val bgLuminance = borderSamples[sampleCount / 4]
 
         val pixels = IntArray(rw * rh)
         bitmap.getPixels(pixels, 0, rw, left, top, rw, rh)
 
-        // Check if old text actually exists inside this region
+        // Detect actual high-contrast text (white/gold letters), never a soft radial background glow
         var brightPixels = 0
-        val threshold = bgLuminance + 42
+        val textThreshold = bgLuminance + 75
         for (p in pixels) {
-            if (pixelLuminance(p) > threshold) {
+            if (pixelLuminance(p) > textThreshold) {
                 brightPixels++
             }
         }
-        // If less than 0.5% of the area has bright text pixels, the template is already clean -> skip!
-        if (brightPixels * 200 < pixels.size) return
+        // If less than 0.4% of the area has bright text pixels, the template is already clean -> skip!
+        if (brightPixels * 250 < pixels.size) return
 
-        // Precompute clean left/right background color for each row from pixels just outside the rect
-        val featherPx = 6f
-        val leftEdgeColors = IntArray(rh)
-        val rightEdgeColors = IntArray(rh)
-        for (row in 0 until rh) {
-            val y = top + row
-            leftEdgeColors[row] = sampleCleanStripColor(
+        // Sample clean background strips just ABOVE and BELOW each column to preserve radial gradients
+        val maxBgLum = bgLuminance + 42
+        val rawTop = IntArray(rw) { col ->
+            sampleCleanVerticalStrip(
                 bitmap = bitmap,
-                startX = (left - 10).coerceAtLeast(0),
-                endX = (left - 1).coerceAtLeast(0),
-                y = y,
-                fallbackLum = bgLuminance,
+                x = left + col,
+                startY = (top - 12).coerceAtLeast(0),
+                endY = (top - 1).coerceAtLeast(0),
+                maxBgLum = maxBgLum,
             )
-            rightEdgeColors[row] = sampleCleanStripColor(
+        }
+        val rawBottom = IntArray(rw) { col ->
+            sampleCleanVerticalStrip(
                 bitmap = bitmap,
-                startX = right.coerceAtMost(bw - 1),
-                endX = (right + 9).coerceAtMost(bw - 1),
-                y = y,
-                fallbackLum = bgLuminance,
+                x = left + col,
+                startY = bottom.coerceAtMost(bh - 1),
+                endY = (bottom + 11).coerceAtMost(bh - 1),
+                maxBgLum = maxBgLum,
             )
         }
 
-        val maxRowF = (rw - 1).coerceAtLeast(1).toFloat()
+        val fallbackColor = Color.rgb(bgLuminance, bgLuminance, bgLuminance)
+        fillMissingEdgeColumns(rawTop, fallbackColor)
+        fillMissingEdgeColumns(rawBottom, fallbackColor)
+
+        val topEdgeColors = smoothColorArray(rawTop, radius = 18)
+        val bottomEdgeColors = smoothColorArray(rawBottom, radius = 18)
+
+        val featherPx = 10f
+        val maxRowF = (rh - 1).coerceAtLeast(1).toFloat()
         for (row in 0 until rh) {
             val rowOffset = row * rw
-            val cLeft = leftEdgeColors[row]
-            val cRight = rightEdgeColors[row]
+            val ty = row / maxRowF
             val edgeAlphaY = minOf(
                 (row + 1) / featherPx,
                 (rh - row) / featherPx,
                 1f,
             )
             for (col in 0 until rw) {
-                val tx = col / maxRowF
-                val fillColor = lerpColor(cLeft, cRight, tx)
+                val fillColor = lerpColor(topEdgeColors[col], bottomEdgeColors[col], ty)
                 val edgeAlphaX = minOf(
                     (col + 1) / featherPx,
                     (rw - col) / featherPx,
@@ -342,30 +350,26 @@ object QuoteCardGenerator {
         bitmap.setPixels(pixels, 0, rw, left, top, rw, rh)
     }
 
-    private fun sampleCleanStripColor(
+    /**
+     * Averages clean dark background pixels along a short vertical strip at column [x].
+     * Returns -1 if all pixels in the strip are bright foreground elements (e.g., diamond or title).
+     */
+    private fun sampleCleanVerticalStrip(
         bitmap: Bitmap,
-        startX: Int,
-        endX: Int,
-        y: Int,
-        fallbackLum: Int,
+        x: Int,
+        startY: Int,
+        endY: Int,
+        maxBgLum: Int,
     ): Int {
-        val lo = minOf(startX, endX)
-        val hi = maxOf(startX, endX)
-        var bestColor = bitmap.getPixel(lo, y)
-        var bestDiff = Int.MAX_VALUE
+        val lo = minOf(startY, endY)
+        val hi = maxOf(startY, endY)
         var rSum = 0
         var gSum = 0
         var bSum = 0
         var count = 0
-        for (x in lo..hi) {
+        for (y in lo..hi) {
             val c = bitmap.getPixel(x, y)
-            val lum = pixelLuminance(c)
-            val diff = kotlin.math.abs(lum - fallbackLum)
-            if (diff < bestDiff) {
-                bestDiff = diff
-                bestColor = c
-            }
-            if (lum <= fallbackLum + 32) {
+            if (pixelLuminance(c) <= maxBgLum) {
                 rSum += Color.red(c)
                 gSum += Color.green(c)
                 bSum += Color.blue(c)
@@ -375,8 +379,70 @@ object QuoteCardGenerator {
         return if (count > 0) {
             Color.rgb(rSum / count, gSum / count, bSum / count)
         } else {
-            bestColor
+            -1
         }
+    }
+
+    /**
+     * Bridges any missing (-1) columns by linearly interpolating between nearest valid neighbors.
+     */
+    private fun fillMissingEdgeColumns(colors: IntArray, fallbackColor: Int) {
+        val n = colors.size
+        var firstValid = -1
+        for (i in 0 until n) {
+            if (colors[i] != -1) {
+                firstValid = i
+                break
+            }
+        }
+        if (firstValid == -1) {
+            colors.fill(fallbackColor)
+            return
+        }
+        for (i in 0 until firstValid) {
+            colors[i] = colors[firstValid]
+        }
+        var lastValid = firstValid
+        var i = firstValid + 1
+        while (i < n) {
+            if (colors[i] != -1) {
+                if (i - lastValid > 1) {
+                    val span = (i - lastValid).toFloat()
+                    for (k in (lastValid + 1) until i) {
+                        colors[k] = lerpColor(colors[lastValid], colors[i], (k - lastValid) / span)
+                    }
+                }
+                lastValid = i
+            }
+            i++
+        }
+        for (k in (lastValid + 1) until n) {
+            colors[k] = colors[lastValid]
+        }
+    }
+
+    /**
+     * Applies a horizontal box-average smoothing pass to eliminate noise/sparkles along the edge.
+     */
+    private fun smoothColorArray(colors: IntArray, radius: Int): IntArray {
+        val n = colors.size
+        val out = IntArray(n)
+        for (i in 0 until n) {
+            val lo = (i - radius).coerceAtLeast(0)
+            val hi = (i + radius).coerceAtMost(n - 1)
+            var rSum = 0
+            var gSum = 0
+            var bSum = 0
+            val count = hi - lo + 1
+            for (j in lo..hi) {
+                val c = colors[j]
+                rSum += Color.red(c)
+                gSum += Color.green(c)
+                bSum += Color.blue(c)
+            }
+            out[i] = Color.rgb(rSum / count, gSum / count, bSum / count)
+        }
+        return out
     }
 
     private fun pixelLuminance(color: Int): Int {
